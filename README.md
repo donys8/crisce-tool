@@ -10,6 +10,7 @@ This repository is a fork of [se2p/crisce-tool](https://github.com/se2p/crisce-t
 
 - **Modern stack:** Python 3.11+, BeamNG.tech v0.40 and BeamNGpy 1.37 (the original targets BeamNG.research v1.7 and BeamNGpy 1.18), with NumPy 2 and Matplotlib 3.10+ compatibility fixes.
 - **Planned vehicle speeds:** both vehicles reach the collision point at the same time, at a speed set with `--speed-multiplier`, after a run-up that brings them to full speed so they hit without braking. See [Vehicle speeds and timing](#vehicle-speeds-and-timing).
+- **Real maps:** the crash is simulated on the road segment of `west_coast_usa`, `east_coast_usa` or `italy` that matches the sketch best, with the vehicles placed on the road surface (`--map`). See [Maps](#maps).
 - **Crash timeout:** a run that produces no crash stops with an error instead of running forever (`--crash-timeout`).
 - **Sensor dataset:** optional IMU, LiDAR and camera recording of both vehicles through the crash (`--enable-sensors`). See [Sensor dataset](#sensor-dataset).
 
@@ -159,6 +160,19 @@ Options:
                                   crashed and halted this many simulated
                                   seconds after the estimated crash time.
                                   [default: 10.0; x>0]
+  --map [auto|west_coast_usa|east_coast_usa|italy|smallgrid]
+                                  Level to simulate on. A map level places the
+                                  sketch on the road segment of that map that
+                                  matches it best (junction layout, angles,
+                                  curvature, width, flat enough, road under
+                                  the vehicles' paths); 'auto' picks the best
+                                  match of west_coast_usa, east_coast_usa and
+                                  italy; 'smallgrid' builds the sketched roads
+                                  on an empty level, as the original CRISCE.
+                                  [default: auto]
+  --navgraph-cache DIRECTORY      Folder caching the maps' road networks (read
+                                  once per map, which loads the level).
+                                  [default: <beamng-user>/crisce_navgraph]
   --enable-sensors                Record an IMU / LiDAR / camera dataset from
                                   both vehicles to
                                   <output>/sensors/<vehicle_id>/.
@@ -203,7 +217,25 @@ To drive faster and also record the sensor dataset, add for example:
 python crisce/app.py generate --accident-sketch ./Datasets/CIREN/100237 --dataset-name ciren --beamng-home <BEAMNG_HOME> --beamng-user <BEAMNG_USER> --speed-multiplier 1.5 --enable-sensors --sensors imu,lidar --sensor-hz 10
 ```
 
-Not every sketch leads to a crash: if the AI drivers deviate slightly from the planned paths, glancing collisions can turn into near misses, and the run then stops with a `TimeoutError` after `--crash-timeout` seconds. In our tests at the default speed, 9 of the 10 sample sketches in `Datasets` crash (CIREN-99817 misses by about 0.1 m).
+Not every sketch leads to a crash: if the AI drivers deviate slightly from the planned paths, glancing collisions can turn into near misses, and the run then stops with a `TimeoutError` after `--crash-timeout` seconds. In our tests at the default speed with `--map auto`, 9 of the 10 sample sketches in `Datasets` crash; SYNTH-fourway_1, whose sketch has the vehicles only graze, misses on the `east_coast_usa` site it is placed on (it crashes with `--map west_coast_usa`). On `smallgrid`, CIREN-99817 misses instead.
+
+### Maps
+
+By default (`--map auto`) CRISCE simulates the crash on a real BeamNG.tech map instead of drawing the sketched roads on the empty `smallgrid` level. It searches the road networks of `west_coast_usa`, `east_coast_usa` and `italy` for the road segment that matches the sketch best, and uses the best one; `--map west_coast_usa` (or `east_coast_usa`, `italy`) restricts the search to one map, and `--map smallgrid` restores the original behaviour.
+
+How a site is chosen:
+
+- Sketches with a junction are matched to map junctions with at least as many branches, trying every pairing of sketch and map branches; sketches with a single straight or curved road are matched along every paved road of the map.
+- Each candidate is aligned to the map's road centrelines and scored on: distance between the sketch's and the map's centrelines and their directions (which captures branch angles and curvature), road width, whether the vehicles' whole drive paths (including the run-ups) and parked vehicles are on the road, how steep the drive paths are (sketches are flat), and whether the map has roads in the sketched area that the sketch does not show (an extra junction branch, a parallel carriageway, a driveway). Roads at another height, such as bridges over the site, are ignored.
+- The chosen site is plotted in `simulation/map_placement.jpg` and reported in `summary.json` (`map`, `map_placement` with the rotation, translation, road height and score, and `map_placement_candidates` with the best score on each map).
+
+Spawn check: the road network does not show roadside objects (signs, props, kerbs). After the vehicles have spawned and settled, CRISCE checks that neither is damaged, that both rest on the road and are upright; if not, it rejects the site and loads the next best one (up to three sites per map, at least 30 m apart). Rejected sites are listed in `summary.json` (`map_rejected_sites`).
+
+Heights: each vehicle spawns on the road surface, with z taken from the map's road network at its spawn point (plus 5 cm), and tilted to the road's surface normal, so it neither drops from the air nor starts inside the road on slopes and banked roads. AI script nodes and the debug drawings follow the road surface too.
+
+CRISCE still plans and evaluates the crash in the sketch's flat coordinate frame: positions, directions and bounding boxes read from the simulator are converted back to that frame (z becomes the height above the road), and the road similarity compares the sketch's roads with the map roads under them. The sensor dataset (`--enable-sensors`) stays in the map's world coordinates.
+
+The maps' road networks are read from the simulator the first time each map is used, which loads the level once (about a minute each), and cached in `<beamng-user>/crisce_navgraph/` (or `--navgraph-cache`).
 
 ### Vehicle speeds and timing
 

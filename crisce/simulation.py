@@ -3,6 +3,8 @@ from beamngpy import BeamNGpy, Scenario, Road, Vehicle, angle_to_quat
 from beamngpy.logging import BNGDisconnectedError
 from beamngpy.sensors import Electrics, Damage, Timer
 from kinematics import timeAlongRunUp
+import map_placement
+from map_placement import MAP_LEVELS, MapRoads, SketchGeometry, findPlacements, loadNavgraph, fetchNavgraph
 import matplotlib.pyplot as plt
 from matplotlib.transforms import Bbox
 import numpy as np
@@ -16,7 +18,7 @@ class Simulation():
     def __init__(self, vehicles, roads, lane_nodes, kinematics, time_efficiency, output_folder,
                  car_length, car_width, car_length_sim, sketch_type_external, height, width,
                  crash_impact_model, sampling_frequency=10, socket_timeout=300.0, crash_timeout=10.0,
-                 sensor_recorder=None):
+                 sensor_recorder=None, map_name="smallgrid", navgraph_cache=None):
         self.crash_analysis_log = dict()
         self.crash_analysis_log["vehicles"] = dict()
         self.crash_analysis_log["roads"] = dict()
@@ -47,6 +49,18 @@ class Simulation():
         self.crash_timeout = crash_timeout
         # Optional SensorRecorder (IMU / LiDAR / camera dataset); None disables sensor recording
         self.sensor_recorder = sensor_recorder
+        # 'smallgrid' builds the sketched roads on an empty level, as the original CRISCE; a map level
+        # ('west_coast_usa', 'east_coast_usa', 'italy') or 'auto' (the best of the three) places the sketch on the
+        # map road segment that matches it best (see map_placement.py)
+        if map_name not in ("smallgrid", "auto") + MAP_LEVELS:
+            raise ValueError("unknown map {!r}".format(map_name))
+        self.map_name = map_name
+        self.navgraph_cache = navgraph_cache
+        self.placement = None       # MapPlacement: sketch frame <-> world frame on a map level
+        self.placement_candidates = dict()
+        self._placement_queue = []  # further sites, best first, in case the chosen one is unusable
+        self.rejected_sites = []
+        self._map_roads_cache = None
 
     def setupBeamngSimulation(self, file, beamng_port, beamng_home, beamng_user):
         t0 = time.time()
@@ -64,11 +78,27 @@ class Simulation():
         self.bng = beamng
 
         try:
-            scenario = self._buildScenario(file)
-            scenario.make(beamng)
-            beamng.scenario.load(scenario)
-            # After loading, the simulator waits for further input to actually start
-            beamng.scenario.start()
+            if self.map_name != "smallgrid":
+                self._placeOnMap()
+            while True:
+                scenario = self._buildScenario(file)
+                scenario.make(beamng)
+                beamng.scenario.load(scenario)
+                # After loading, the simulator waits for further input to actually start
+                beamng.scenario.start()
+                problem = self._checkSpawn() if self.placement is not None else None
+                if problem is None:
+                    break
+                # The site has an obstacle the road network does not show (a sign, a prop, a kerb...):
+                # move on to the next best site
+                print("Site rejected: {}".format(problem))
+                self.rejected_sites.append(dict(self.placement.describe(), reason=problem))
+                if not self._placement_queue:
+                    raise RuntimeError("No usable site for the sketch: every candidate site was rejected "
+                                       "({})".format(problem))
+                self.placement = self._placement_queue.pop(0)
+                self._map_roads_cache = None
+                self._announcePlacement()
         except BaseException:
             self.close()
             raise
@@ -78,17 +108,157 @@ class Simulation():
         self.time_efficiency["beamng_loaded"] = t1 - t0
         return beamng, scenario
 
+    # Height of the spawn position above the road surface (m). BeamNG spawns a vehicle with its wheels at the
+    # given height, as on smallgrid where vehicles spawn at z = 0; a few centimetres avoid starting inside
+    # the road mesh on cambered roads
+    SPAWN_HEIGHT_ABOVE_ROAD_M = 0.05
+
+    def _sketchArea(self):
+        ratio = self.car_length_sim / self.car_length
+        return (0.0, self.width * ratio, 0.0, self.height * ratio)
+
+    def _parkedPosition(self, vehicle_color):
+        """ Sketch-frame position of a vehicle at its first snapshot. """
+        ratio = self.car_length_sim / self.car_length
+        orig_pos = self.vehicles[vehicle_color]["snapshots"][0]["center_of_car"]
+        return orig_pos[0] * ratio, self.height * ratio - orig_pos[1] * ratio
+
+    def _placeOnMap(self):
+        """
+        Finds the map road segment matching the sketch (on self.map_name, or on every supported level for
+        'auto') and sets self.placement. Navigation graphs missing from the cache are read from the simulator
+        first, which loads each such level once.
+        """
+        t0 = time.time()
+        levels = MAP_LEVELS if self.map_name == "auto" else (self.map_name,)
+        drive_paths, parked = [], []
+        for color in self.vehicles:
+            kin = self.vehicles[color].get("kinematics", {})
+            if kin.get("drive_path"):
+                drive_paths.append(kin["drive_path"])
+            else:
+                parked.append(self._parkedPosition(color))
+        sketch = SketchGeometry(self.lane_nodes, drive_paths, parked_points=parked, area=self._sketchArea())
+
+        for level in levels:
+            navgraph = loadNavgraph(self.navgraph_cache, level)
+            if navgraph is None:
+                print("Reading the road network of {} (once; cached in {})".format(level, self.navgraph_cache))
+                navgraph = fetchNavgraph(self.bng, level, self.navgraph_cache)
+            navgraph.setdefault("level", level)
+            placements = findPlacements(sketch, MapRoads(navgraph), level, count=self.SITES_PER_MAP)
+            if placements:
+                placement = placements[0]
+                self.placement_candidates[level] = placement
+                self._placement_queue += placements
+                print("Best match on {:<15} score {:.2f}  {}".format(level, placement.score, {
+                    k: round(float(v), 2) for k, v in placement.details.items()}))
+        if not self._placement_queue:
+            raise RuntimeError("No road on {} matches the sketch".format(", ".join(levels)))
+        self._placement_queue.sort(key=lambda p: p.score)
+        self.placement = self._placement_queue.pop(0)
+        self._placementSketch = sketch
+        self._announcePlacement()
+        self.time_efficiency["map_placement"] = time.time() - t0
+
+    # Number of alternative sites kept per map, and the spawn check's limits
+    SITES_PER_MAP = 3
+    SPAWN_SETTLE_S = 1.5
+    SPAWN_HEIGHT_RANGE_M = (-0.3, 0.6)   # vehicle reference height above the road after settling
+
+    def _announcePlacement(self):
+        anchor = self.placement.toWorld(self._placementSketch.anchor)
+        print("Placing the sketch on {} at ({:.1f}, {:.1f}, {:.1f}), rotated by {:.1f} degrees (score {:.2f})".format(
+            self.placement.level, *anchor, math.degrees(self.placement.theta), self.placement.score))
+        self._plotPlacement(self._placementSketch)
+
+    def _checkSpawn(self):
+        """
+        After the vehicles have spawned and settled, checks that the site is usable: no vehicle is damaged
+        (e.g. spawned into a sign or a prop that the road network does not show), each rests on the road at a
+        normal height and is upright. Returns None, or a description of the problem.
+        """
+        time.sleep(self.SPAWN_SETTLE_S)  # the scenario runs in real time until the drive starts
+        for color in self.vehicles:
+            vehicle = self.crash_analysis_log["vehicles"][color]["vehicle"]
+            sensors = self._pollVehicle(vehicle)
+            pos, _, up = self._vehiclePose(vehicle)
+            if sensors["damage"]["damage"] > 0:
+                parts = sorted((sensors["damage"].get("part_damage") or {}).keys())
+                return "the {} vehicle is damaged after spawning ({:.0f}; {})".format(
+                    color, sensors["damage"]["damage"], ", ".join(p.split("/")[-1] for p in parts[:4]))
+            low, high = self.SPAWN_HEIGHT_RANGE_M
+            if not low <= pos[2] <= high:
+                return "the {} vehicle rests {:.2f} m above the road".format(color, pos[2])
+            if up[2] < 0.9:
+                return "the {} vehicle is tilted (up vector z = {:.2f})".format(color, up[2])
+            print("{} vehicle settled {:.2f} m above the road, undamaged".format(color, pos[2]))
+        return None
+
+    def _plotPlacement(self, sketch):
+        """ Saves the matched map site with the sketch's roads and the vehicles' drive paths on top. """
+        placement = self.placement
+        center = placement.toWorldXY(sketch.anchor)
+        radius = sketch.extent + 60
+        points = placement.roads.points
+        near = np.linalg.norm(points[:, :2] - center, axis=1) < radius
+        same_level = np.abs(points[:, 2] - placement.site_z) < map_placement.SAME_LEVEL_DZ_M
+        fig, ax = plt.subplots(figsize=(12, 12))
+        ax.scatter(points[near & same_level, 0], points[near & same_level, 1], s=2, c="0.55", label="map roads")
+        ax.scatter(points[near & ~same_level, 0], points[near & ~same_level, 1], s=2, c="0.85",
+                   label="map roads at another height (bridges, underpasses)")
+        for i, lane in enumerate(sketch.lanes):
+            w = placement.toWorldXY(lane[:, :2])
+            ax.plot(w[:, 0], w[:, 1], "-", color="k", lw=lane[0, 3] * 2.2, alpha=0.2,
+                    label="sketch roads" if i == 0 else None, solid_capstyle="butt")
+        x0, x1, y0, y1 = sketch.area
+        box = placement.toWorldXY(np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]))
+        ax.plot(box[:, 0], box[:, 1], "k--", lw=0.8, label="sketch area")
+        for color in self.vehicles:
+            kin = self.vehicles[color].get("kinematics", {})
+            if kin.get("drive_path"):
+                w = placement.toWorldXY(np.asarray(kin["drive_path"])[:, :2])
+                ax.plot(w[:, 0], w[:, 1], "-", color=color, lw=2, label="{} drive path (with run-up)".format(color))
+            else:
+                w = placement.toWorldXY(self._parkedPosition(color))
+                ax.plot(w[0], w[1], "s", color=color, ms=10, label="{} parked".format(color))
+        ax.set_aspect("equal")
+        ax.set_xlim(center[0] - radius, center[0] + radius)
+        ax.set_ylim(center[1] - radius, center[1] + radius)
+        ax.legend(loc="upper right", fontsize=9)
+        ax.set_title("{} at ({:.0f}, {:.0f}), road height {:.1f} m, score {:.2f}".format(
+            placement.level, center[0], center[1], placement.site_z, placement.score))
+        fig.savefig(self.output_folder + "map_placement.jpg", dpi=90, bbox_inches="tight")  # the site in use
+        plt.close(fig)
+
+    def _toWorldScript(self, script):
+        """ AI script nodes from the sketch frame to the map, on the road surface. """
+        if self.placement is None:
+            return script
+        converted = []
+        for node in script:
+            x, y, z = self.placement.toWorld((node["x"], node["y"]))
+            converted.append(dict(node, x=x, y=y, z=z))
+        return converted
+
+    def _toWorldPoints(self, points, z_offset=0.0):
+        if self.placement is None:
+            return points
+        return [self.placement.toWorld(p, z_offset=z_offset) for p in points]
+
     def _buildScenario(self, file):
         """ Creates the BeamNG scenario (roads, vehicles and their sensors) from the processed sketch. """
-        scenario = Scenario('smallgrid', "{}".format(file))
+        level = self.placement.level if self.placement is not None else 'smallgrid'
+        scenario = Scenario(level, "{}".format(file))
         distorted_height = self.height * self.car_length_sim / self.car_length
 
-        road_id = ['main_road_1', 'main_road_2', 'main_road_3', 'main_road_4', 'main_road_5', 'main_road_6']
-        for i, lane in enumerate(self.lane_nodes):
-            road = Road('track_editor_C_center', rid=road_id[i], interpolate=True)
-            # Each node is an (x, y, z, width) tuple
-            road.add_nodes(*lane)
-            scenario.add_road(road)
+        if self.placement is None:
+            road_id = ['main_road_1', 'main_road_2', 'main_road_3', 'main_road_4', 'main_road_5', 'main_road_6']
+            for i, lane in enumerate(self.lane_nodes):
+                road = Road('track_editor_C_center', rid=road_id[i], interpolate=True)
+                # Each node is an (x, y, z, width) tuple
+                road.add_nodes(*lane)
+                scenario.add_road(road)
 
         for vehicle_color in self.vehicles:
             self.crash_analysis_log["vehicles"][vehicle_color] = dict()
@@ -98,13 +268,25 @@ class Simulation():
             y = distorted_height - (orig_pos[1] * self.car_length_sim / self.car_length)
 
             rot_quat = angle_to_quat((0, 0, -angle - 90))  # legacy `rot` Euler angles (degrees)
+            # With a yaw of g (degrees, about +Z) a BeamNG vehicle faces (-sin g, -cos g)
+            g = math.radians(-angle - 90)
+            heading = (-math.sin(g), -math.cos(g))
             kinematics = self.vehicles[vehicle_color].get("kinematics", {})
             if kinematics.get("spawn_point") is not None:
-                # Moving vehicle: spawn at the start of its run-up, facing along it. With a yaw of g
-                # (degrees, about +Z) a BeamNG vehicle faces (-sin g, -cos g), hence g = atan2(-hx, -hy).
+                # Moving vehicle: spawn at the start of its run-up, facing along it; g = atan2(-hx, -hy)
                 x, y = kinematics["spawn_point"]
                 hx, hy = kinematics["spawn_heading"]
+                heading = (hx, hy)
                 rot_quat = angle_to_quat((0, 0, math.degrees(math.atan2(-hx, -hy))))
+            pos = (round(x, 1), round(y, 1), 0)
+            if self.placement is not None:
+                # On a map: on the road surface (z from the road network), with the vehicle's up axis along
+                # the road's surface normal so that it rests on sloped or banked roads without dropping
+                pos = self.placement.toWorld((x, y), z_offset=self.SPAWN_HEIGHT_ABOVE_ROAD_M)
+                rot_quat = self.placement.spawnQuat(pos[:2], self.placement.toWorldDir(heading))
+                self.crash_analysis_log["vehicles"][vehicle_color]["spawn_world"] = pos
+                print("{} vehicle spawns at ({:.2f}, {:.2f}, {:.2f}) on {}, road surface at z = {:.2f}".format(
+                    vehicle_color, *pos, level, pos[2] - self.SPAWN_HEIGHT_ABOVE_ROAD_M))
 
             vehicle = Vehicle("{}_vehicle".format(vehicle_color),
                               model='etk800',
@@ -114,7 +296,7 @@ class Simulation():
             # vehicles that overlap), and auto_enter=False keeps the player camera free so that
             # it does not override aerialViewCamera().
             scenario.add_vehicle(vehicle,
-                                 pos=(round(x, 1), round(y, 1), 0),
+                                 pos=pos,
                                  rot_quat=rot_quat,
                                  safe_spawn=False,
                                  auto_enter=False)
@@ -135,16 +317,20 @@ class Simulation():
         vehicle.sensors.poll()
         return vehicle.sensors
 
-    @staticmethod
-    def _vehiclePose(vehicle):
+    def _vehiclePose(self, vehicle):
         """
         Returns the vehicle's (pos, dir, up) from its last polled state as plain (x, y, z) tuples.
 
         All three are expressed in BeamNG.tech's world frame, which is right-handed with +Z pointing up:
         `pos` is the position of the vehicle's reference node, `dir` is the unit vector the vehicle's
         front points to and `up` is the unit vector of its roof. Tuples keep the values JSON-serialisable.
+        On a map level they are converted to the sketch frame (z: height above the road surface), so that
+        CRISCE's evaluation compares them with the sketch as on smallgrid.
         """
         state = vehicle.state
+        if self.placement is not None:
+            return (self.placement.toSketch(state['pos']), self.placement.toSketchDir(state['dir']),
+                    self.placement.toSketchDir(state['up']))
         return tuple(state['pos']), tuple(state['dir']), tuple(state['up'])
 
     @staticmethod
@@ -177,6 +363,10 @@ class Simulation():
         # cam_pos = (orig[0] - 10, self.height - orig[1], width_of_coverage - 20)
         cam_pos = (orig[0], distorted_height - orig[1], width_of_coverage)
         cam_dir = (0, 1, -60)
+        if self.placement is not None:
+            x, y, z = self.placement.toWorld(cam_pos[:2])
+            cam_pos = (x, y, z + cam_pos[2])
+            cam_dir = self.placement.toWorldDir(cam_dir)
         self.bng.camera.set_free(cam_pos, cam_dir)
 
         # # Real World 3D picture of the crash sketch
@@ -194,8 +384,11 @@ class Simulation():
         # fig = plt.figure(figsize=(20, 17))
         # ax = fig.add_subplot(111)
 
-        road_names_list = list(self.bng.scenario.get_roads().keys())
-        road_geometry_edges = [self.bng.scenario.get_road_edges(road) for road in road_names_list]
+        if self.placement is not None:
+            road_names_list, road_geometry_edges = self._mapRoadEdges()
+        else:
+            road_names_list = list(self.bng.scenario.get_roads().keys())
+            road_geometry_edges = [self.bng.scenario.get_road_edges(road) for road in road_names_list]
         for i, road in enumerate(road_geometry_edges):
             self.crash_analysis_log["roads"][road_names_list[i]] = dict()
 
@@ -239,8 +432,51 @@ class Simulation():
         # plt.savefig("Internal_Validity\internal_road_7.jpg", bbox_inches='tight')
         # fig.savefig("Internal_Validity\internal_road_7.jpg", bbox_inches='tight')
 
+    def _mapRoadEdges(self):
+        """
+        The map roads under each sketched road piece, in the sketch frame and in the format of
+        get_road_edges(): for each sketch lane, the map centreline samples along it (within its length and
+        half-width plus 2 m), offset to both sides by the map road's half-width. Used for plotting and for
+        CRISCE's road similarity, which compares them with the sketch's widths and lengths.
+        """
+        if self._map_roads_cache is not None:
+            return self._map_roads_cache
+        roads = self.placement.roads
+        names, edges = [], []
+        for i, lane in enumerate(self.lane_nodes):
+            lane = np.asarray(lane, dtype=float)
+            lane_pts, _ = map_placement._resample(lane, 0.5)
+            center = self.placement.toWorldXY(lane_pts[:, :2].mean(axis=0))
+            reach = np.max(np.linalg.norm(self.placement.toWorldXY(lane_pts[:, :2]) - center, axis=1)) + 10
+            idx = np.asarray(roads.tree.query_ball_point(center, reach), dtype=int)
+            if len(idx):
+                idx = idx[np.abs(roads.points[idx, 2] - self.placement.site_z) < map_placement.SAME_LEVEL_DZ_M]
+            rows = []
+            if len(idx):
+                local = np.array([self.placement.toSketch(p)[:2] for p in roads.points[idx]])
+                tree = map_placement.cKDTree(lane_pts[:, :2])
+                dist, nearest = tree.query(local)
+                inside = (dist < lane_pts[nearest, 3] / 2 + 2.0) & (nearest > 0) & (nearest < len(lane_pts) - 1)
+                order = np.argsort(nearest[inside])
+                for j in idx[inside][order]:
+                    tangent = self.placement.toSketchDir((roads.tangents[j][0], roads.tangents[j][1], 0.0))
+                    normal = np.array([-tangent[1], tangent[0]])
+                    c = np.array(self.placement.toSketch(roads.points[j])[:2])
+                    r = roads.radius[j]
+                    left, right = c + normal * r, c - normal * r
+                    rows.append({"left": [left[0], left[1], 0.0], "right": [right[0], right[1], 0.0],
+                                 "middle": [c[0], c[1], 0.0]})
+            if not rows:  # no map road under this sketch road: a zero-size road scores as dissimilar
+                rows = [{"left": [0.0, 0.0, 0.0], "right": [0.0, 0.0, 0.0], "middle": [0.0, 0.0, 0.0]}]
+            names.append("map_road_{}".format(i + 1))
+            edges.append(rows)
+        self._map_roads_cache = (names, edges)
+        return self._map_roads_cache
+
     def getBboxRect(self, vehicle):
         bbox = vehicle.get_bbox()
+        if self.placement is not None:  # corners in the sketch frame
+            bbox = {k: self.placement.toSketch(v) for k, v in bbox.items()}
         boundary_x = [
             bbox['front_bottom_left'][0],
             bbox['front_bottom_right'][0],
@@ -473,7 +709,7 @@ class Simulation():
                 script.append({'x': float(entry["path"][i][0]), 'y': float(entry["path"][i][1]), 'z': 0, 't': float(t)})
             if len(script) < 3:  # BeamNG needs at least 3 nodes
                 continue
-            vehicles[color].ai.set_script(script, cling=False)
+            vehicles[color].ai.set_script(self._toWorldScript(script), cling=False)
             print("t = {:.2f} s: delaying {} vehicle by {:.2f} s to arrive with the other vehicle at t = {:.2f} s"
                   .format(now, color, target - predicted[color], target))
             entry["delay"] = target - entry["time_to_impact"]
@@ -482,11 +718,11 @@ class Simulation():
         for vehicle_color in self.vehicles:
             trajectories = self.vehicles[vehicle_color]["trajectories"]
             # The planned trajectory as a polyline plus a sphere per point (legacy add_debug_line)
-            self.bng.debug.add_polyline(coordinates=trajectories["debug_trajectory"],
+            self.bng.debug.add_polyline(coordinates=self._toWorldPoints(trajectories["debug_trajectory"], 0.1),
                                         rgba_color=self._toUnitColor(trajectories["point_colors"][0]),
                                         cling=True,
                                         offset=0.1)
-            self.bng.debug.add_spheres(coordinates=[sphere[:3] for sphere in trajectories["spheres"]],
+            self.bng.debug.add_spheres(coordinates=self._toWorldPoints([sphere[:3] for sphere in trajectories["spheres"]], 0.1),
                                        radii=[sphere[3] for sphere in trajectories["spheres"]],
                                        rgba_colors=[self._toUnitColor(c) for c in trajectories["sphere_colors"]],
                                        cling=True,
@@ -533,11 +769,13 @@ class Simulation():
         # Script nodes are {'x', 'y', 'z', 't'} dicts in world coordinates, 't' in seconds from now
         if (len(self.vehicles["red"]["snapshots"]) > 1):
             vehicle_red.ai.set_mode('manual')
-            vehicle_red.ai.set_script(self.vehicles["red"]["trajectories"]["script_trajectory"], cling=False)
+            vehicle_red.ai.set_script(self._toWorldScript(self.vehicles["red"]["trajectories"]["script_trajectory"]),
+                                      cling=False)
 
         if (len(self.vehicles["blue"]["snapshots"]) > 1):
             vehicle_blue.ai.set_mode('manual')
-            vehicle_blue.ai.set_script(self.vehicles["blue"]["trajectories"]["script_trajectory"], cling=False)
+            vehicle_blue.ai.set_script(self._toWorldScript(self.vehicles["blue"]["trajectories"]["script_trajectory"]),
+                                       cling=False)
 
 
         # Estimated crash time, in simulated seconds after the scripts start

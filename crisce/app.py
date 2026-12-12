@@ -183,6 +183,15 @@ def _parseOption(parser, param, value):
               show_default=True,
               help="Stop the simulation if the vehicles have not crashed and halted this many simulated seconds "
                    "after the estimated crash time.")
+@click.option('--map', 'map_name', required=False, default="auto", show_default=True,
+              type=click.Choice(["auto", "west_coast_usa", "east_coast_usa", "italy", "smallgrid"]),
+              help="Level to simulate on. A map level places the sketch on the road segment of that map that "
+                   "matches it best (junction layout, angles, curvature, width, flat enough, road under the "
+                   "vehicles' paths); 'auto' picks the best match of west_coast_usa, east_coast_usa and italy; "
+                   "'smallgrid' builds the sketched roads on an empty level, as the original CRISCE.")
+@click.option('--navgraph-cache', required=False, type=click.Path(file_okay=False), default=None,
+              help="Folder caching the maps' road networks (read once per map, which loads the level). "
+                   "[default: <beamng-user>/crisce_navgraph]")
 @click.option('--enable-sensors', is_flag=True, default=False,
               help="Record an IMU / LiDAR / camera dataset from both vehicles to <output>/sensors/<vehicle_id>/.")
 @click.option('--sensors', 'sensor_names', required=False, default=",".join(AVAILABLE_SENSORS), show_default=True,
@@ -201,7 +210,7 @@ def _parseOption(parser, param, value):
 #                   "This file contains the data necerrary to validate the generated simulation")
 @click.pass_context
 def generate(ctx, accident_sketch, dataset_name, output_to, beamng_home, beamng_user, speed_multiplier,
-             crash_timeout, enable_sensors, sensor_names, sensor_hz, camera_resolution):
+             crash_timeout, map_name, navgraph_cache, enable_sensors, sensor_names, sensor_hz, camera_resolution):
     # Pass the context of the command down the line
     ctx.ensure_object(dict)
 
@@ -309,7 +318,9 @@ def generate(ctx, accident_sketch, dataset_name, output_to, beamng_home, beamng_
                                 sensor_recorder=SensorRecorder(output_folder, sensors=sensor_names,
                                                                sensor_hz=sensor_hz,
                                                                camera_resolution=camera_resolution)
-                                if enable_sensors else None)
+                                if enable_sensors else None,
+                                map_name=map_name,
+                                navgraph_cache=navgraph_cache or os.path.join(beamng_user, "crisce_navgraph"))
 
         logger.info("Generation Ends")
 
@@ -455,7 +466,13 @@ def generate(ctx, accident_sketch, dataset_name, output_to, beamng_home, beamng_
                "planned_time_to_impact_s": vehicles["red"]["kinematics"]["time_to_impact"],
                "runup_time_s": vehicles["red"]["kinematics"]["runup_time"],
                "runup_length_m": {color: vehicles[color]["kinematics"]["runup_length"] for color in vehicles},
-               "planned_impact_point": {color: vehicles[color]["kinematics"]["impact_point"] for color in vehicles}}
+               "planned_impact_point": {color: vehicles[color]["kinematics"]["impact_point"] for color in vehicles},
+               "map": simulation.placement.level if simulation.placement is not None else "smallgrid",
+               "map_placement": simulation.placement.describe() if simulation.placement is not None else None,
+               "map_rejected_sites": simulation.rejected_sites,
+               "map_placement_candidates": {level: {"score": p.score, "rotation_deg": p.describe()["rotation_deg"],
+                                                    "translation": p.describe()["translation"]}
+                                            for level, p in simulation.placement_candidates.items()}}
 
         with open(os.path.join(output_folder, "summary.json"), 'w') as fp:
             json.dump(log, fp, indent=1)
@@ -464,7 +481,7 @@ def generate(ctx, accident_sketch, dataset_name, output_to, beamng_home, beamng_
             crash_metrics = {key: log[key] for key in (
                 "simulated_impact", "quality_of_env", "quality_of_crash", "quality_of_traj", "simulation_accuracy",
                 "crash_disp_error", "crash_IOU", "speed_multiplier", "planned_speed_m_s", "planned_time_to_impact_s",
-                "planned_impact_point")}
+                "planned_impact_point", "map", "map_placement")}
             crash_metrics["vehicle_part_damage"] = {color: simulation.crash_analysis_log["vehicles"][color].get("simulation_damage")
                                                for color in ("red", "blue")}
             simulation.sensor_recorder.writeMetadata(crash_metrics)
