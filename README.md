@@ -1,8 +1,19 @@
 # CRISCE: Automatically Generating Critical Driving Scenarios From Car Accident Sketches
 
-This document describes how to install and use CRISCE (CRItical SCEnario), the tool developed by Jasim Ahmed and others for automatically generate simulations of car crashed from accident sketches using [BeamNG.tech](https://beamng.tech/).
+This document describes how to install and use CRISCE (CRItical SCEnario), the tool developed by Jasim Ahmed and others for automatically generating simulations of car crashes from accident sketches using [BeamNG.tech](https://beamng.tech/).
 
 A video demonstration of the tool is available on [YouTube](https://youtu.be/G8GJl4wTchI).
+
+## About this fork
+
+This repository is a fork of [se2p/crisce-tool](https://github.com/se2p/crisce-tool) that ports CRISCE to current software and extends it:
+
+- **Modern stack:** Python 3.11+, BeamNG.tech v0.40 and BeamNGpy 1.37 (the original targets BeamNG.research v1.7 and BeamNGpy 1.18), with NumPy 2 and Matplotlib 3.10+ compatibility fixes.
+- **Planned vehicle speeds:** both vehicles reach the collision point at the same time, at a speed set with `--speed-multiplier`, after a run-up that brings them to full speed so they hit without braking. See [Vehicle speeds and timing](#vehicle-speeds-and-timing).
+- **Crash timeout:** a run that produces no crash stops with an error instead of running forever (`--crash-timeout`).
+- **Sensor dataset:** optional IMU, LiDAR and camera recording of both vehicles through the crash (`--enable-sensors`). See [Sensor dataset](#sensor-dataset).
+
+Because of the speed planning, accuracy scores are not directly comparable with those of the original tool.
 
 ## Repo Organization
 
@@ -15,10 +26,11 @@ A video demonstration of the tool is available on [YouTube](https://youtu.be/G8G
 ├── PythonRobotics   (git submodule)
 ├── README.md
 ├── crisce
+├── demo
 └── requirements.txt
 ```
 
-The `crisce` folder contains the source code of the tool.
+The `crisce` folder contains the source code of the tool; `app.py` is the command-line entry point and `sensor_recorder.py` records the optional sensor dataset. The `demo` folder contains animations of generated simulations.
 The `Datasets` folder contains the sample accident sketches compatible with the tool: `CIREN` contains sketches from [NHTSA](https://crashviewer.nhtsa.dot.gov/LegacyCIREN/Search); `SYNTH` contains synthetic sketches that we manually created from pre-existing car crash simulations in BeamNG.tech.
 
 `requirements.txt` lists the Python packages needed to run the tool, including `beamngpy` (the Python API to BeamNG.tech), which is installed from PyPI. The bundled `beamngpy-1.18` wheel used by earlier versions of CRISCE is no longer needed and has been removed.
@@ -34,7 +46,7 @@ The `Datasets` folder contains the sample accident sketches compatible with the 
 
 BeamNG.tech is free for research use and can be requested from BeamNG GmbH by submitting the form at [https://register.beamng.tech/](https://register.beamng.tech/).
 
-> **Migration status.** CRISCE runs end-to-end on Python 3.11+, BeamNG.tech v0.40 and BeamNGpy 1.37: `crisce/simulation.py` uses the current BeamNGpy API (e.g. `bng.scenario.load`, `vehicle.sensors.poll()`, `vehicle.ai.set_script`, `bng.camera.set_free`). On CIREN-99817 it reproduces the reference result below (simulation accuracy 68.99 % vs. 69.01 %). The legacy scripts `crisce/crash.py` and `crisce/sensors_output.py` are not used by `app.py` and still target the old BeamNGpy 1.18 API. The original tool was developed against `BeamNG.research v1.7.0.1` and BeamNGpy 1.18.
+> **Migration status.** CRISCE runs end-to-end on Python 3.11+, BeamNG.tech v0.40 and BeamNGpy 1.37: `crisce/simulation.py` uses the current BeamNGpy API (e.g. `bng.scenario.load`, `vehicle.sensors.poll()`, `vehicle.ai.set_script`, `bng.camera.set_free`). Before the speed planning was added, the port reproduced the original tool's result on CIREN-99817 (simulation accuracy 68.99 % vs. 69.01 %). The legacy scripts `crisce/crash.py` and `crisce/sensors_output.py` are not used by `app.py` and still target the old BeamNGpy 1.18 API. The original tool was developed against `BeamNG.research v1.7.0.1` and BeamNGpy 1.18.
 
 ## Installation
 
@@ -55,7 +67,7 @@ Choose a folder where BeamNG.tech stores its user data (cache, mods and simulati
 Clone the repository together with the `PythonRobotics` submodule:
 
 ```
-git clone --recurse-submodules https://github.com/se2p/crisce-tool.git
+git clone --recurse-submodules https://github.com/donys8/crisce-tool.git
 cd crisce-tool
 ```
 
@@ -126,60 +138,72 @@ python crisce/app.py generate --help
 Usage: app.py generate [OPTIONS]
 
 Options:
-  --accident-sketch PATH        Input accident sketch for generating the
-                                simulation  [required]
-  --dataset-name [ciren|synth]  Name of the dataset the accident comes from.
-                                [required]
-  --output-to PATH              Folder to store outputs. It will created if
-                                not present. If omitted we use the accident
-                                folder.
-  --beamng-home PATH            Home folder of the BeamNG.research simulator
-                                [required]
-  --beamng-user PATH            User folder of the BeamNG.research simulator
-                                [required]
+  --accident-sketch PATH          Input accident sketch for generating the
+                                  simulation  [required]
+  --dataset-name [ciren|synth]    Name of the dataset the accident comes from.
+                                  [required]
+  --output-to PATH                Folder to store outputs. It will be created
+                                  if not present. If omitted we use the
+                                  accident folder.
+  --beamng-home PATH              Home folder of the BeamNG.tech simulator
+                                  [required]
+  --beamng-user PATH              User folder of the BeamNG.tech simulator
+                                  [required]
   --speed-multiplier FLOAT RANGE  Scales the vehicles' speeds. At 1.0 the
-                                vehicle with the longer path to the collision
-                                point drives at 34 mi/h; the other vehicle's
-                                speed is set so that both reach the collision
-                                point at the same time.  [default: 1.0; x>0]
-  --crash-timeout FLOAT RANGE   Stop the simulation if the vehicles have not
-                                crashed and halted this many simulated seconds
-                                after the estimated crash time.  [default:
-                                10.0; x>0]
-  --enable-sensors              Record an IMU / LiDAR / camera dataset from
-                                both vehicles to
-                                <output>/sensors/<vehicle_id>/.
-  --sensors TEXT                Comma-separated sensors to record with
-                                --enable-sensors, from: imu,lidar,camera.
-                                [default: imu,lidar,camera]
-  --sensor-hz INTEGER RANGE     Sensor sampling rate (Hz).  [default: 20;
-                                1<=x<=160]
-  --camera-resolution TEXT      Camera image size as WIDTHxHEIGHT.  [default:
-                                640x480]
-  --help                        Show this message and exit.
+                                  vehicle with the longer path to the
+                                  collision point drives at 34 mi/h; the other
+                                  vehicle's speed is set so that both reach
+                                  the collision point at the same time.
+                                  [default: 1.0; x>0]
+  --crash-timeout FLOAT RANGE     Stop the simulation if the vehicles have not
+                                  crashed and halted this many simulated
+                                  seconds after the estimated crash time.
+                                  [default: 10.0; x>0]
+  --enable-sensors                Record an IMU / LiDAR / camera dataset from
+                                  both vehicles to
+                                  <output>/sensors/<vehicle_id>/.
+  --sensors TEXT                  Comma-separated sensors to record with
+                                  --enable-sensors, from: imu,lidar,camera.
+                                  [default: imu,lidar,camera]
+  --sensor-hz INTEGER RANGE       Sensor sampling rate (Hz). The simulation
+                                  runs at 160 physics steps per second, so the
+                                  effective rate is 160 divided by a whole
+                                  number of steps (e.g. 20 Hz = every 8
+                                  steps).  [default: 20; 1<=x<=160]
+  --camera-resolution TEXT        Camera image size as WIDTHxHEIGHT.
+                                  [default: 640x480]
+  --help                          Show this message and exit.
 ```
 
 The following commands show how you can generate a simulation of a real car crash (i.e., from a sketch in the CIREN dataset) and from a simulated crash (i.e., from a sketch in the SYNTH dataset). The difference between the two dataset is that for sketches of real car crashes, we have information about the expected impact; while, for synthetic sketches the information is missing.
 
-For example, to create a simulation form the following sketch (i.e., CIREN-99817):
-![CIREN-99817](./Datasets/CIREN/99817/sketch.jpeg)
+For example, to create a simulation from the following sketch (i.e., CIREN-100237):
+![CIREN-100237](./Datasets/CIREN/100237/sketch.jpeg)
 
-![CIREN-99817](./demo/99817.gif)
+![CIREN-100237](./demo/100237.gif)
 
-you can run the following command (after replacing `<BEAMNG_HOME>` and `<BEAMNG_USER>` with the appropriate values:
+you can run the following command (after replacing `<BEAMNG_HOME>` and `<BEAMNG_USER>` with the appropriate values):
 
 ```
-python crisce/app.py generate --accident-sketch ./Datasets/CIREN/99817 --dataset-name ciren --beamng-home <BEAMNG_HOME> --beamng-user <BEAMNG_USER>
+python crisce/app.py generate --accident-sketch ./Datasets/CIREN/100237 --dataset-name ciren --beamng-home <BEAMNG_HOME> --beamng-user <BEAMNG_USER>
 ```
 
-To create a simulation form the following synthetic sketch (i.e., fourway_1):
-![CIREN-99817](./Datasets/SYNTH/fourway_1/sketch.jpg)
+To create a simulation from the following synthetic sketch (i.e., fourway_1):
+![SYNTH-fourway_1](./Datasets/SYNTH/fourway_1/sketch.jpg)
 
 you can run the following command:
 
 ```
 python crisce/app.py generate --accident-sketch ./Datasets/SYNTH/fourway_1 --dataset-name synth --beamng-home <BEAMNG_HOME> --beamng-user <BEAMNG_USER>
 ```
+
+To drive faster and also record the sensor dataset, add for example:
+
+```
+python crisce/app.py generate --accident-sketch ./Datasets/CIREN/100237 --dataset-name ciren --beamng-home <BEAMNG_HOME> --beamng-user <BEAMNG_USER> --speed-multiplier 1.5 --enable-sensors --sensors imu,lidar --sensor-hz 10
+```
+
+Not every sketch leads to a crash: if the AI drivers deviate slightly from the planned paths, glancing collisions can turn into near misses, and the run then stops with a `TimeoutError` after `--crash-timeout` seconds. In our tests at the default speed, 9 of the 10 sample sketches in `Datasets` crash (CIREN-99817 misses by about 0.1 m).
 
 ### Vehicle speeds and timing
 
@@ -218,13 +242,15 @@ With `--enable-sensors`, CRISCE attaches BeamNG.tech sensors to both vehicles an
 The `generate` command produces a number of intermediate outputs that show the progress of the computation and measure the accuracy of the simulation that is printed on the console:
 
 ```
-Quality_of_environment = 33.0, quality_of_crash = 17.0, quality_of_trajecory = 19.009199327937655
-Crash Simulation Accuracy =  69.00919932793765 %
+Quality_of_environment = 33.0, quality_of_crash = 17.0, quality_of_trajecory = 28.6729301594271
+Crash Simulation Accuracy =  78.6729301594271 %
 ```
+
+(CIREN-100237 at the default speed; results vary slightly between runs.)
 
 The intermediate results instead are stored under the sketch folder (under `output`) or the folder configured via the `--output-to` parameter.
 
-For the case CIREN-99817 for example, those are the intermediate results produced by CRISCE:
+For example, these are the intermediate results produced by CRISCE (the number of `road` images depends on the sketch):
 
 ```
 output/
@@ -265,8 +291,10 @@ output/
 │   ├── 3_crisce_beamng_efficiency.jpg
 │   ├── 3_crisce_efficiency.jpg
 │   └── 4_trace_veh_BBOX.jpg
+├── sensors            (only with --enable-sensors)
+│   ├── red_vehicle
+│   └── blue_vehicle
 └── summary.json
 ```
 
-
-
+`summary.json` contains the simulated trajectories, speeds and times of both vehicles, the impact, all accuracy scores and the planned speeds and run-up (see [Vehicle speeds and timing](#vehicle-speeds-and-timing)).

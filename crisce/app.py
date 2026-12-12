@@ -169,11 +169,11 @@ def _parseOption(parser, param, value):
               multiple=False,
               help="Name of the dataset the accident comes from.")
 @click.option('--output-to', required=False, type=click.Path(exists=False), multiple=False,
-              help="Folder to store outputs. It will created if not present. If omitted we use the accident folder.")
+              help="Folder to store outputs. It will be created if not present. If omitted we use the accident folder.")
 @click.option('--beamng-home', required=True, type=click.Path(exists=True), multiple=False,
-              help="Home folder of the BeamNG.research simulator")
+              help="Home folder of the BeamNG.tech simulator")
 @click.option('--beamng-user', required=True, type=click.Path(exists=True), multiple=False,
-              help="User folder of the BeamNG.research simulator")
+              help="User folder of the BeamNG.tech simulator")
 @click.option('--speed-multiplier', required=False, type=click.FloatRange(min=0, min_open=True), default=1.0,
               show_default=True,
               help="Scales the vehicles' speeds. At 1.0 the vehicle with the longer path to the collision point "
